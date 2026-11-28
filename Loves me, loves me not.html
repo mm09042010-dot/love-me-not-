@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Loves me, loves me not</title>
+<style>
+:root{--bg:#050826;color-scheme:dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#050826}}
+:root[data-theme="dark"]{--bg:#050826}
+html{height:100%;scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;height:100%;background:var(--bg);overflow:hidden;touch-action:manipulation;-webkit-user-select:none;user-select:none}
+#stage{position:fixed;top:0;right:0;bottom:0;left:0;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);box-sizing:border-box;background:var(--bg)}
+canvas{display:block;width:100%;height:100%;image-rendering:pixelated;image-rendering:crisp-edges;image-rendering:pixelated}
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="c" width="160" height="240"></canvas></div>
+<div id="err" style="display:none;position:fixed;left:8px;right:8px;top:8px;z-index:9;color:#fff;font:14px sans-serif"></div>
+<noscript><p style="color:#fff;font:16px sans-serif;padding:16px">Please turn on JavaScript and open this page in a browser.</p></noscript>
+<script>
+window.addEventListener("error",function(e){var d=document.getElementById("err");if(d){d.style.display="block";d.textContent="Error: "+e.message;}});
+</script>
+<script>
+"use strict";
+const PETALS = 13;               // odd: ends on "LOVES ME", even: "LOVES ME NOT"
+const CH = 240, FPS = 60, HEAD_Y = 98, BASE_Y = 205, GROUND_TOP = 184;
+let CW = 160;
+const BAYER = [[0,8,2,10],[12,4,14,6],[3,11,1,9],[15,7,13,5]];
+const TOUCH = window.matchMedia("(hover: none)").matches;
+
+/* ---------- helpers ---------- */
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function mkRng(seed){const r=mulberry32(seed);return{
+  random:r,
+  randrange:(a,b)=>b===undefined?Math.floor(r()*a):a+Math.floor(r()*(b-a)),
+  choice:arr=>arr[Math.floor(r()*arr.length)],
+  triangular:(lo,hi,mode)=>{const u=r(),c=(mode-lo)/(hi-lo);return u<c?lo+Math.sqrt(u*(hi-lo)*(mode-lo)):hi-Math.sqrt((1-u)*(hi-lo)*(hi-mode));}};}
+const rand=(a,b)=>a+Math.random()*(b-a);
+const pick=a=>a[Math.floor(Math.random()*a.length)];
+const lerp=(a,b,t)=>[Math.floor(a[0]+(b[0]-a[0])*t),Math.floor(a[1]+(b[1]-a[1])*t),Math.floor(a[2]+(b[2]-a[2])*t)];
+function mixStops(stops,t){t=Math.max(0,Math.min(1,t));for(let k=0;k<stops.length-1;k++){const [t0,c0]=stops[k],[t1,c1]=stops[k+1];if(t<=t1)return lerp(c0,c1,(t-t0)/(t1-t0));}return stops[stops.length-1][1];}
+const rgb=c=>"rgb("+c[0]+","+c[1]+","+c[2]+")";
+
+class Buf{
+  constructor(w,h,opaque){this.w=w;this.h=h;this.img=new ImageData(w,h);this.d=this.img.data;if(opaque)for(let i=3;i<this.d.length;i+=4)this.d[i]=255;}
+  set(x,y,c){if(x<0||y<0||x>=this.w||y>=this.h)return;const i=(y*this.w+x)*4;this.d[i]=c[0];this.d[i+1]=c[1];this.d[i+2]=c[2];this.d[i+3]=255;}
+  canvas(){const c=document.createElement("canvas");c.width=this.w;c.height=this.h;c.getContext("2d").putImageData(this.img,0,0);return c;}
+}
+
+/* ---------- pixel font ---------- */
+const FONT={
+ L:["X....","X....","X....","X....","X....","X....","XXXXX"],
+ O:[".XXX.","X...X","X...X","X...X","X...X","X...X",".XXX."],
+ V:["X...X","X...X","X...X","X...X","X...X",".X.X.","..X.."],
+ E:["XXXXX","X....","X....","XXXX.","X....","X....","XXXXX"],
+ S:[".XXXX","X....","X....",".XXX.","....X","....X","XXXX."],
+ M:["X...X","XX.XX","X.X.X","X.X.X","X...X","X...X","X...X"],
+ N:["X...X","XX..X","X.X.X","X..XX","X...X","X...X","X...X"],
+ T:["XXXXX","..X..","..X..","..X..","..X..","..X..","..X.."],
+ C:[".XXXX","X....","X....","X....","X....","X....",".XXXX"],
+ I:["XXXXX","..X..","..X..","..X..","..X..","..X..","XXXXX"],
+ K:["X...X","X..X.","X.X..","XX...","X.X..","X..X.","X...X"],
+ P:["XXXX.","X...X","X...X","XXXX.","X....","X....","X...."],
+ A:[".XXX.","X...X","X...X","XXXXX","X...X","X...X","X...X"]
+};
+function textWidth(t,s){let w=0;for(const ch of t)w+=(ch===" "?4:6)*s;return w-s;}
+function drawText(ctx,text,cx,y,color,shadow,scale){
+  scale=scale||2;let x=Math.round(cx-textWidth(text,scale)/2);
+  for(const ch of text){
+    if(ch===" "){x+=4*scale;continue;}
+    const rows=FONT[ch];
+    ctx.fillStyle=rgb(shadow);
+    rows.forEach((row,ry)=>{for(let rx=0;rx<5;rx++)if(row[rx]==="X")ctx.fillRect(x+rx*scale+1,y+ry*scale+1,scale,scale);});
+    ctx.fillStyle=rgb(color);
+    rows.forEach((row,ry)=>{for(let rx=0;rx<5;rx++)if(row[rx]==="X")ctx.fillRect(x+rx*scale,y+ry*scale,scale,scale);});
+    x+=6*scale;
+  }
+}
+
+/* ---------- sprites ---------- */
+function buildPetal(){
+  const w=9,h=23,b=new Buf(w,h);
+  const edge=[150,188,232],mid=[205,226,248],core=[236,246,255],shade=[176,204,240];
+  for(let y=0;y<h;y++){
+    const hw=4.3*Math.pow(Math.sin(Math.PI*(y+0.5)/h),0.75);
+    for(let x=0;x<w;x++){
+      const dx=x-4;
+      if(Math.abs(dx)<=hw){
+        const d=Math.abs(dx)/Math.max(hw,0.1);
+        let c=d<0.35?core:d<0.78?mid:edge;
+        if(dx<0&&d>0.35)c=d<0.78?shade:edge;
+        if(x===4&&y>3&&y<h-5)c=[192,216,244];
+        b.set(x,y,c);
+      }
+    }
+  }
+  return b.canvas();
+}
+function buildLeaf(dir){
+  const w=15,h=7,b=new Buf(w,h);
+  for(let x=0;x<w;x++){
+    const hw=3.2*Math.pow(Math.sin(Math.PI*(x+0.5)/w),0.9);
+    for(let y=0;y<h;y++){
+      const dy=y-3;
+      if(Math.abs(dy)<=hw){
+        let c=dy<0?[70,175,90]:[34,122,62];
+        if(Math.abs(dy)>hw-0.9)c=[24,92,50];
+        if(dy===0)c=[96,200,112];
+        b.set(dir>0?x:w-1-x,y,c);
+      }
+    }
+  }
+  return b.canvas();
+}
+function buildCenter(rng){
+  const b=new Buf(17,17);
+  for(let y=0;y<17;y++)for(let x=0;x<17;x++){
+    const d=Math.hypot(x-8,y-8);
+    if(d<=7.6){
+      let c;
+      if(d>6.2)c=[186,98,24];
+      else{
+        c=((x+y)%2)?[232,156,44]:[240,168,56];
+        const r=rng.random();
+        if(r<0.16)c=[170,92,26];else if(r<0.26)c=[255,206,96];
+      }
+      if(x+y<9&&d<6.2)c=lerp(c,[255,220,120],0.35);
+      b.set(x,y,c);
+    }
+  }
+  return b.canvas();
+}
+const HEART_BIG=["..XX.XX..",".XXXXXXX.",".XXXXXXX.","..XXXXX..","...XXX...","....X...."];
+const HEART_SMALL=[".X.X.","XXXXX",".XXX.","..X.."];
+function buildHeart(pat,color,light){
+  const b=new Buf(pat[0].length,pat.length);
+  pat.forEach((row,y)=>{for(let x=0;x<row.length;x++)if(row[x]==="X")b.set(x,y,(y===1&&(x===1||x===2||x===5))?light:color);});
+  return b.canvas();
+}
+
+/* ---------- scenery ---------- */
+function buildBackground(rng){
+  const b=new Buf(CW,CH,true);
+  const stops=[[0,[6,8,38]],[0.45,[14,28,98]],[0.8,[30,66,156]],[1,[66,112,200]]];
+  const levels=12,pal=[];for(let i=0;i<=levels;i++)pal.push(mixStops(stops,i/levels));
+  for(let y=0;y<CH;y++){
+    const t=Math.min(1,y/190)*levels,lo=Math.floor(t),frac=t-lo;
+    for(let x=0;x<CW;x++){
+      const i=lo+(frac>(BAYER[y%4][x%4]+0.5)/16?1:0);
+      b.set(x,y,pal[Math.min(i,levels)]);
+    }
+  }
+  const nStars=Math.round(70*CW/160);
+  for(let k=0;k<nStars;k++){
+    const x=rng.randrange(CW),y=rng.randrange(0,150);
+    b.set(x,y,rng.choice([[150,165,220],[200,212,255],[255,255,255]]));
+  }
+  const mx=CW-32,my=42,mr=9;
+  for(let y=my-20;y<=my+20;y++)for(let x=mx-20;x<=mx+20;x++){
+    if(x<0||x>=CW||y<0||y>=CH)continue;
+    const d=Math.hypot(x-mx,y-my);
+    if(d<=mr){
+      let c=((x-mx)+(y-my)>-6)?[252,242,176]:[255,250,205];
+      if(((x*7+y*13)%11+11)%11===0)c=[232,220,150];
+      b.set(x,y,c);
+    }else if(d<mr+11){
+      const a=Math.pow(1-(d-mr)/11,1.6);
+      if(a*16>BAYER[y%4][x%4]+0.5)b.set(x,y,[150,168,214]);
+    }
+  }
+  for(let x=0;x<CW;x++){
+    const far=Math.trunc(152+9*Math.sin(x/21+0.5)+5*Math.sin(x/8.3+2));
+    const near=Math.trunc(166+6*Math.sin(x/29+2.2)+3*Math.sin(x/11));
+    for(let y=far;y<196;y++)b.set(x,y,((x+y)%5)?[30,44,116]:[34,50,124]);
+    for(let y=near;y<196;y++)b.set(x,y,((x+y)%6)?[20,32,92]:[24,38,100]);
+  }
+  for(let x=0;x<CW;x++){
+    const top=Math.trunc(GROUND_TOP+2.5*Math.sin(x/6)+1.5*Math.sin(x/2.7));
+    for(let y=top;y<CH;y++){
+      let t=(y-GROUND_TOP)/(CH-GROUND_TOP);t=Math.max(0,Math.min(1,t))*5;
+      const lo=Math.floor(t),i=lo+((t-lo)>(BAYER[y%4][x%4]+0.5)/16?1:0);
+      let c=lerp([48,134,64],[16,58,36],i/5);
+      if(rng.random()<0.06)c=lerp(c,[10,40,26],0.5);
+      b.set(x,y,c);
+    }
+  }
+  const nT=Math.round(90*CW/160);
+  for(let k=0;k<nT;k++){
+    const x=rng.randrange(CW),by=rng.randrange(GROUND_TOP+1,200),h=rng.randrange(2,5);
+    const c=rng.choice([[70,168,84],[52,142,70],[86,188,98]]);
+    for(let j=0;j<h;j++)b.set(x+Math.floor(j/3),by-j,c);
+  }
+  return b.canvas();
+}
+function buildForeground(rng){
+  const b=new Buf(CW,CH,false);
+  const greens=[[70,170,86],[50,140,68],[92,196,104],[36,112,58]];
+  const n=Math.round(230*CW/160);
+  for(let k=0;k<n;k++){
+    const x=rng.randrange(-2,CW+2),by=Math.trunc(rng.triangular(196,CH,232));
+    const h=Math.trunc(2+(by-190)/8+rng.random()*4),lean=rng.choice([-1,0,0,1]),c=rng.choice(greens);
+    for(let j=0;j<h;j++)b.set(x+Math.floor(lean*j/3),by-j,c);
+    if(rng.random()<0.07){
+      const px=x+Math.floor(lean*h/3),py=by-h,f=rng.choice([[255,226,120],[250,250,255]]);
+      if(px>=0&&px<CW-1&&py>0){b.set(px,py,f);b.set(px+1,py,f);}
+    }
+  }
+  return b.canvas();
+}
+
+/* ---------- game ---------- */
+const cv=document.getElementById("c"),ctx=cv.getContext("2d");
+ctx.imageSmoothingEnabled=false;
+const SP={petal:buildPetal(),leafR:buildLeaf(1),leafL:buildLeaf(-1),center:buildCenter(mkRng(7)),
+  heartsBig:[buildHeart(HEART_BIG,[236,70,108],[255,160,190]),buildHeart(HEART_BIG,[255,120,160],[255,205,220])],
+  heartsSmall:[buildHeart(HEART_SMALL,[236,70,108],[255,160,190]),buildHeart(HEART_SMALL,[255,120,160],[255,205,220])]};
+const G={cx:80,bg:null,fg:null,twinkle:[],petals:[],falling:[],landed:[],hearts:[],plucked:0,text:null,textT:0,finished:false,finishT:0,shake:0,t:0};
+
+function drawRot(img,x,y,ccwDeg){
+  ctx.save();ctx.translate(Math.round(x),Math.round(y));ctx.rotate(-ccwDeg*Math.PI/180);
+  ctx.drawImage(img,-img.width/2,-img.height/2);ctx.restore();
+}
+function rebuildScenery(){
+  const rng=mkRng(7);
+  G.cx=Math.floor(CW/2);
+  G.bg=buildBackground(rng);G.fg=buildForeground(rng);
+  G.twinkle=[];const n=16+Math.floor(CW/20);
+  for(let i=0;i<n;i++)G.twinkle.push([rng.randrange(6,CW-6),rng.randrange(4,140),rng.random()*6.3]);
+}
+function resizeWorld(width){
+  const old=G.cx;CW=width;cv.width=CW;cv.height=CH;ctx.imageSmoothingEnabled=false;
+  rebuildScenery();
+  const dx=G.cx-old;
+  for(const p of G.falling.concat(G.landed))p.x+=dx;
+  for(const h of G.hearts){h.x+=dx;h.x0+=dx;}
+}
+function resetFlower(){
+  G.petals=[];for(let i=0;i<PETALS;i++)G.petals.push({a:i*360/PETALS+rand(-4,4),state:"on"});
+  G.falling=[];G.landed=[];G.hearts=[];G.plucked=0;G.text=null;G.textT=0;G.finished=false;G.finishT=0;G.shake=0;G.t=0;
+}
+const sway=()=>Math.sin(G.t*0.025)*0.8+G.shake*Math.sin(G.t*0.9)*2.2;
+const headPos=()=>[G.cx+sway(),HEAD_Y];
+function petalPos(a){const [hx,hy]=headPos(),r=a*Math.PI/180;return[hx+Math.sin(r)*18,hy-Math.cos(r)*18];}
+
+function spawnHeart(initial){
+  const [hx,hy]=headPos();
+  G.hearts.push({x:hx+rand(-14,14),y:hy+rand(-16,4)-(initial?8:0),x0:hx+rand(-14,14),vy:rand(0.35,0.7),ph:rand(0,6.3),col:Math.floor(Math.random()*2),age:initial?Math.floor(Math.random()*40):0});
+}
+function pluck(){
+  const left=G.petals.filter(p=>p.state==="on");
+  if(!left.length){resetFlower();return;}
+  const p=pick(left);p.state="fall";
+  const [x,y]=petalPos(p.a),r=p.a*Math.PI/180;
+  Object.assign(p,{x,y,vx:Math.sin(r)*0.4+rand(-0.25,0.25),vy:-0.15,rot:-p.a,spin:(Math.random()<0.5?-1:1)*rand(1.2,3.2),ph:rand(0,6.3),ground:rand(201,232),age:0});
+  G.falling.push(p);G.plucked++;
+  G.text=(G.plucked%2===1)?"LOVES ME":"LOVES ME NOT";G.textT=0;G.shake=1;
+  if(left.length===1){G.finished=true;G.finishT=0;if(G.text==="LOVES ME")for(let i=0;i<10;i++)spawnHeart(true);}
+}
+function update(){
+  G.t++;G.shake*=0.93;G.textT++;
+  for(let i=G.falling.length-1;i>=0;i--){
+    const p=G.falling[i];
+    p.age++;p.vy=Math.min(p.vy+0.03,0.9);
+    p.x+=p.vx+Math.sin(p.age*0.07+p.ph)*0.45;p.y+=p.vy;p.rot+=p.spin;p.spin*=0.995;
+    if(p.y>=p.ground){
+      p.x=Math.max(8,Math.min(CW-8,p.x));p.state="land";
+      p.target=90+180*Math.round((p.rot-90)/180)+rand(-28,28);p.landT=0;
+      G.falling.splice(i,1);G.landed.push(p);
+    }
+  }
+  for(const p of G.landed)if(p.landT<=28){p.rot+=(p.target-p.rot)*0.22;p.landT++;if(p.landT>28)p.rot=p.target;}
+  if(G.finished&&G.text==="LOVES ME"){G.finishT++;if(G.finishT%(G.finishT<240?5:26)===0)spawnHeart(false);}
+  for(let i=G.hearts.length-1;i>=0;i--){
+    const h=G.hearts[i];h.age++;h.y-=h.vy;h.x=h.x0+Math.sin(G.t*0.05+h.ph)*3.5;
+    if(h.y<34)G.hearts.splice(i,1);
+  }
+}
+function draw(){
+  ctx.drawImage(G.bg,0,0);
+  for(const [x,y,ph] of G.twinkle){
+    const v=(Math.sin(G.t*0.05+ph)+1)/2;
+    ctx.fillStyle=rgb(lerp([90,104,170],[255,255,255],v));ctx.fillRect(x,y,1,1);
+    if(v>0.85){ctx.fillStyle="rgb(150,164,230)";ctx.fillRect(x+1,y,1,1);ctx.fillRect(x-1,y,1,1);ctx.fillRect(x,y+1,1,1);ctx.fillRect(x,y-1,1,1);}
+  }
+  const [hx,hy]=headPos(),sw=hx-G.cx;
+  const stemX=y=>{const t=(BASE_Y-y)/(BASE_Y-HEAD_Y);return Math.round(G.cx+sw*t*t);};
+  for(let y=HEAD_Y+4;y<=BASE_Y;y++){const x=stemX(y);ctx.fillStyle="rgb(30,118,58)";ctx.fillRect(x,y,1,1);ctx.fillStyle="rgb(64,170,92)";ctx.fillRect(x+1,y,1,1);}
+  drawRot(SP.leafR,stemX(150)+9,146,28);
+  drawRot(SP.leafL,stemX(172)-7,168,-28);
+  for(const p of G.petals)if(p.state==="on"){const [x,y]=petalPos(p.a);drawRot(SP.petal,x,y,-p.a);}
+  ctx.drawImage(SP.center,Math.round(hx)-8,Math.round(hy)-8);
+  for(const p of G.landed)drawRot(SP.petal,p.x,p.y,p.rot);
+  for(const p of G.falling)drawRot(SP.petal,p.x,p.y,p.rot);
+  ctx.drawImage(G.fg,0,0);
+  for(const h of G.hearts){
+    const s=(h.age<120?SP.heartsBig:SP.heartsSmall)[h.col];
+    ctx.drawImage(s,Math.round(h.x-s.width/2),Math.round(h.y-s.height/2));
+  }
+  if(G.text){
+    const bounce=G.textT<10?Math.max(0,4-Math.floor(G.textT/2)):0;
+    if(G.text==="LOVES ME")drawText(ctx,G.text,Math.floor(CW/2),12-bounce,[255,158,206],[112,44,96]);
+    else drawText(ctx,G.text,Math.floor(CW/2),12-bounce,[112,172,244],[24,44,112]);
+  }
+  const v=(Math.sin(G.t*0.06)+1)/2;
+  drawText(ctx,TOUCH?"TAP":"CLICK SPACE",Math.floor(CW/2),CH-22,lerp([226,124,176],[255,158,206],v),[112,44,96]);
+}
+
+/* ---------- loop, input, resize ---------- */
+let acc=0,last=performance.now();
+function frame(now){
+  acc+=Math.min(100,now-last);last=now;
+  const step=1000/FPS;let n=0;
+  while(acc>=step&&n<5){update();acc-=step;n++;}
+  draw();requestAnimationFrame(frame);
+}
+let resizeTimer=null;
+function wantedWidth(){
+  let w=cv.clientWidth,h=cv.clientHeight;
+  if(w<10||h<10){w=window.innerWidth||390;h=window.innerHeight||844;}
+  return Math.min(900,Math.max(140,Math.round(w*CH/h)));
+}
+function scheduleResize(){
+  clearTimeout(resizeTimer);
+  resizeTimer=setTimeout(()=>{const w=wantedWidth();if(w!==CW)resizeWorld(w);},120);
+}
+addEventListener("resize",scheduleResize);
+if(window.ResizeObserver)new ResizeObserver(scheduleResize).observe(document.getElementById("stage"));
+addEventListener("keydown",e=>{
+  if(e.code==="Space"||e.key===" "){e.preventDefault();if(!e.repeat)pluck();}
+  else if(e.key==="r"||e.key==="R")resetFlower();
+  else if((e.key==="f"||e.key==="F")&&document.documentElement.requestFullscreen){
+    if(document.fullscreenElement)document.exitFullscreen();else document.documentElement.requestFullscreen();
+  }
+});
+cv.addEventListener("pointerdown",e=>{e.preventDefault();pluck();});
+
+resetFlower();
+resizeWorld(wantedWidth());
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
